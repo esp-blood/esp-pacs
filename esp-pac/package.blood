@@ -1,0 +1,5 @@
+Package {
+    name: "pac"
+    entry: "pac.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+}

@@ -1,16 +1,7 @@
-#!/usr/bin/env python3
-"""Check the commit envelope. Reviewers check the English and imperative mood."""
-import re
-import sys
-from pathlib import Path
-
-lines = [s for s in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
-         if not s.startswith("#")]
-subject = lines[0] if lines else ""
-pattern = (r"(?:build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)"
-           r"(?:\([a-z0-9][a-z0-9./_-]*\))?!?: [a-z][^\n]*")
-if (not re.fullmatch(pattern, subject) or subject.endswith(".")
-        or len(subject) > 72 or (len(lines) > 1 and lines[1].strip())):
-    sys.exit("Use type(scope): imperative subject (72 characters max), then a blank line.")
-if re.search(r"[\u3400-\u9fff\uf900-\ufaff\U00020000-\U000323af]", "\n".join(lines)):
-    sys.exit("Use English throughout the commit message.")
+#!/bin/sh
+if [ -n "${ESP:-}" ]; then exec "$ESP" commit "$@"; fi
+root=$(CDPATH= cd "$(dirname "$0")/.." && pwd) || exit 1
+for cli in "$root/bin/esp" "$root/../esp-tools/bin/esp"; do
+    if [ -x "$cli" ]; then exec "$cli" commit "$@"; fi
+done
+exec esp commit "$@"

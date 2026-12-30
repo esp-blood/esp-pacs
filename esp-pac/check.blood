@@ -1,0 +1,154 @@
+namespace pac
+
+priv fn run_generator(path: str, checking: bool, expected: u8)
+    needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    if checking { std.sys.arg(mut cmd, "--check") }
+    std.sys.arg(mut cmd, path)
+    let child = std.sys.Process.run_status(cmd)?
+    if child.status != (std.sys.Exit.Code { code: expected }) ||
+        (expected == 2 && !child.stderr.contains("stale output")) {
+        fail Problem { detail: "generator returned ${child.status}: ${child.stderr}" }
+    }
+}
+
+priv fn check_output(text: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed, Problem } {
+    let tmp = std.fs_ops.TempFile.create("esp-pac")?
+    let path = tmp.path()
+    defer std.fs_ops.TempFile.remove(move tmp)
+    run_generator(path, false, 0)?
+    run_generator(path, true, 0)?
+    if std.sys.Fs.read_text(path)? != text { fail Problem { detail: "unstable output" } }
+    std.sys.write_text(path, "$text ")?
+    run_generator(path, true, 2)?
+    if std.sys.Fs.read_text(path)? != "$text " { fail Problem { detail: "check modified stale file" } }
+    std.sys.Fs.remove(path)?
+    run_generator(path, true, 2)?
+    if std.sys.Fs.exists(path)? { fail Problem { detail: "check created missing file" } }
+    for file in ["generate.blood", "esp32s3.regs", "headers.sha256"] {
+        let hash = sha256(std.sys.Fs.read_text("esp-pac/$file")?)
+        if !text.contains("// $file SHA-256 $hash\n") { fail Problem { detail: "missing provenance for $file" } }
+    }
+}
+
+priv fn check_declarations(text: str, blocks: Vec<Block>) -> u64 fails { Problem } {
+    let rows = [line.clone() for line in std.text.lines(text) if line.starts_with("priv const ")]
+    let i = 0u64
+    for block in blocks {
+        for item in block.items {
+            let prefix = "priv const PAC_${block.name}_${item.name}: u32 = 0x"
+            if i >= rows.len() || !rows[i].starts_with(prefix) ||
+                rows[i].len() != prefix.len() + 11 || !rows[i].ends_with("u32") {
+                fail Problem { detail: "missing declaration for ${block.name}_${item.name}" }
+            }
+            let literal = rows[i][prefix.len()..prefix.len()+8]
+            let value = if item.mask { item.value } else { block.base + item.value }
+            if !std.enc.is_lower_hex(literal) || (std.num.parse_u64_radix(literal, 16) ?? 0x100000000) != value {
+                fail Problem { detail: "wrong declaration for ${block.name}_${item.name}" }
+            }
+            i += 1
+        }
+    }
+    if rows.len() != i { fail Problem { detail: "unexpected declarations" } }
+    i
+}
+
+priv fn check_layouts(blocks: Vec<Block>) fails { Problem } {
+    for (a, b) in [("I2C0", "I2C1"), ("SPI2", "SPI3")] {
+        for first in blocks {
+            for second in blocks {
+                if first.name == a && second.name == b && first.items != second.items {
+                    fail Problem { detail: "inconsistent $a and $b layout" }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_invalid(source: str) -> u64 fails { Problem } {
+    let invalid = [
+        ("@GPIO", "@UNKNOWN"),
+        ("@SYSTEM", "@GPIO"),
+        ("60004000", "60009000"),
+        ("OUT_W1TC 00c", "OUT_W1TS 00c"),
+        ("OUT_W1TC 00c", "OUT_W1TC 008"),
+        ("OUT_W1TC 00c", "OUT_W1TC 00d"),
+        ("T1_EN=31:31", "T1_EN=32:31"),
+        ("T1_EN=31:31", "T1_EN=30:31"),
+        ("T1_EN=31:31", "T1_EN=31:30"),
+        ("@I2C1 60027000", "@I2C1 60013000"),
+        ("@SPI3 60025000", "@UART1 60025000"),
+        ("@SPI3 60025000", "@SPI3"),
+        ("@RTC_IO 60008400", "@RTC_IO 60008500"),
+        ("@SENS 60008800", "@SENS 60008400"),
+        ("TOUCH_PAD1 088", "TOUCH_PAD1 400"),
+        ("@RMT 60016000", "@RMT 60016400"),
+    ]
+    for (old, replacement) in invalid {
+        let parts = std.text.split_once(source, old) catch {
+            _ => fail Problem { detail: "invalid-map fixture no longer matches $old" }
+        }
+        let changed = "${parts.before}$replacement${parts.after}"
+        if (try parse_map(changed)) is .Ok(_) { fail Problem { detail: "accepted $replacement" } }
+    }
+    invalid.len()
+}
+
+priv fn test_pac(source: str, blocks: Vec<Block>, output: str, lock: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Problem } {
+    let idf = ""
+    let rust = ""
+    let i = 1u64
+    loop {
+        let .Some(option) = std.sys.Env.arg(i) else { break }
+        let .Some(path) = std.sys.Env.arg(i + 1) else { fail Problem { detail: USAGE } }
+        if path == "" || path.starts_with("--") { fail Problem { detail: USAGE } }
+        if option == "--headers" && idf == "" {
+            idf = path.clone()
+        } else if option == "--esp-pacs" && rust == "" {
+            rust = path.clone()
+        } else { fail Problem { detail: USAGE } }
+        i += 2
+    }
+    check_output(output)?
+    let count = check_declarations(output, blocks)?
+    check_layouts(blocks)?
+    let rejected = check_invalid(source)?
+    std.sys.Stdio.write_out("ESP32-S3 PAC passed $count declarations and $rejected invalid maps\n")?
+    if idf != "" {
+        check_headers(idf, lock, blocks)?
+        std.sys.Stdio.write_out("Matched $count values against pinned ESP32-S3 C headers\n")?
+    }
+    if rust != "" {
+        check_rust(rust, blocks)?
+        std.sys.Stdio.write_out("Matched ${blocks.len()} ESP32-S3 base addresses against esp-pacs\n")?
+    }
+}
+
+test "full-width fields and high bits stay unsigned" {
+    assert read_field("WHOLE=31:0")?.value == 0xffffffff
+    assert read_field("HIGH=31:31")?.value == 0x80000000
+    for bad in ["=1:0", "1ST=1:0", "a=2:1", "F=2:-1", "F=1:0:0", "F=0:", "F=32:0"] {
+        assert (try read_field(bad)) is .Err(_)
+    }
+}
+
+test "header arithmetic uses the selected instance and fails closed on unknowns" {
+    let defs = Map.new<str, str>()
+    defs.insert("REG_I2C_BASE(i)", "(B+(i)*0x100)")
+    defs.insert("B", "0x1000")
+    defs.insert("BIT(nr)", "(1UL<<(nr))")
+    defs.insert("ALIAS", "OTHER")
+    defs.insert("OTHER", "ALIAS")
+    assert evaluate(defs, "(DR_REG_I2C_BASE+4)", 1, 0) == .Some(0x1104)
+    assert evaluate(defs, "(DR_REG_I2C_BASE+4)", 0, 0) == .Some(0x1004)
+    assert evaluate(defs, "(BIT(31))", 0, 0) == .Some(0x80000000)
+    assert evaluate(defs, "(((i)>=2)?(B+(i-2)*16):0)", 3, 0) == .Some(0x1010)
+    assert evaluate(defs, "((i)>1?B:0)", 1, 0) == .Some(0)
+    for invalid in ["UNKNOWN", "ALIAS", "1/0", "(3+)", "BIT(32)", "0xGG"] {
+        assert evaluate(defs, invalid, 0, 0) is .None
+    }
+}

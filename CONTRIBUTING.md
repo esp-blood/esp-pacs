@@ -16,6 +16,7 @@ the reason, risk, and migration path for a breaking change. For example,
 fix(build): reject an incomplete library before linking
 ```
 
+Install [esp-tools](https://github.com/esp-blood/esp-tools) as a sibling checkout or put its `bin` directory on `PATH`. The hook needs host Blood 0.0.27.
 Enable the local check with `git config --local core.hooksPath .githooks`.
 It checks the envelope and rejects Han characters. Review the language and mood
 manually. Keep one intent per commit. Include a scope for a package change.

@@ -1,0 +1,191 @@
+namespace pac
+
+priv const USAGE: str = "usage: esp run esp-pac [--check] OUTPUT | test [--headers DIR] [--esp-pacs FILE]"
+priv const BLOCKS: [str; 18] = [
+    "GPIO", "IO_MUX", "SYSTEM", "TIMG1", "SPI2", "SPI3", "I2C0", "I2C1",
+    "UART0", "UART1", "LEDC", "GDMA", "I2S0", "RMT", "SENS", "APB_SARADC",
+    "RTC_IO", "RTC_CNTL",
+]
+
+priv struct Problem { detail: str }
+
+// Keep register offsets relative so paired instances can share a layout.
+@derive(Eq)
+priv struct Item { name: str, value: u64, mask: bool = false }
+priv struct Block { name: str, base: u64, span: u64, items: Vec<Item> }
+
+priv fn sha256(text: str) -> str { std.enc.hex_32(std.crypto.sha256(text)) }
+
+priv fn valid_name(name: str) -> bool {
+    if name.len() == 0 || !std.text.is_ascii_upper(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_upper(c) && !std.text.is_ascii_digit(c) && c != '_' { return false }
+    }
+    true
+}
+
+priv fn start_block(mut blocks: Vec<Block>, tag: str, number: str) fails { Problem } {
+    if !tag.starts_with("@") { fail Problem { detail: "missing block marker" } }
+    let name = tag[1..tag.len()]
+    let known = false
+    for candidate in BLOCKS { if candidate == name { known = true } }
+    if !known { fail Problem { detail: "unexpected block $name" } }
+    if number.len() != 8 || !number.starts_with("600") || !std.enc.is_lower_hex(number) {
+        fail Problem { detail: "invalid base $number" }
+    }
+    let base = std.num.parse_u64_radix(number, 16) catch {
+        _ => fail Problem { detail: "invalid base $number" }
+    }
+    // ESP-IDF 6.0.2 reg_base.h places the RTC blocks in adjacent 1 KiB windows.
+    let span = if name == "SENS" || name == "RTC_IO" || name == "RTC_CNTL" { 0x400u64 } else { 0x1000u64 }
+    if base % span != 0 { fail Problem { detail: "misaligned base $number" } }
+    for other in blocks {
+        if other.name == name { fail Problem { detail: "duplicate block $name" } }
+        if base < other.base + other.span && other.base < base + span {
+            fail Problem { detail: "overlapping blocks $name and ${other.name}" }
+        }
+    }
+    let items: Vec<Item> = [Item { name: "BASE", value: 0 }]
+    blocks.push(Block { name: name.clone(), base, span, items })
+}
+
+priv fn append_item(mut blocks: Vec<Block>, first: u64, item: Item) fails { Problem } {
+    for old in blocks[first].items {
+        if old.name == item.name { fail Problem { detail: "duplicate ${blocks[first].name}_${item.name}" } }
+    }
+    for k in first..blocks.len() { blocks[k].items.push(item.clone()) }
+}
+
+priv fn bit_position(text: str) -> u64 fails { Problem } {
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { fail Problem { detail: "invalid bit position $text" } }
+    }
+    let n = std.num.parse_u64(text) ?? 32
+    if n >= 32 { fail Problem { detail: "out-of-range bit position $text" } }
+    n
+}
+
+priv fn read_field(text: str) -> Item fails { Problem } {
+    let parts = std.text.split(text, "=")
+    if parts.len() != 2 || !valid_name(parts[0]) { fail Problem { detail: "invalid field $text" } }
+    let range = std.text.split(parts[1], ":")
+    if range.len() != 2 { fail Problem { detail: "invalid field $text" } }
+    let hi = bit_position(range[0])?
+    let lo = bit_position(range[1])?
+    if lo > hi { fail Problem { detail: "reversed field $text" } }
+    let value = ((1u64 << (hi - lo + 1)) - 1) << lo
+    Item { name: "${parts[0]}_MASK", value, mask: true }
+}
+
+priv fn parse_line(words: Vec<str>, mut blocks: Vec<Block>, mut first: u64, mut next: u64)
+    fails { Problem } {
+    if words.len() < 2 { fail Problem { detail: "missing address or offset" } }
+    if words[0].starts_with("@") {
+        if blocks.len() > 0 && next == 0 { fail Problem { detail: "empty block" } }
+        if words.len() != 2 && !(words.len() == 4 &&
+            ((words[0] == "@SPI2" && words[2] == "@SPI3") ||
+             (words[0] == "@I2C0" && words[2] == "@I2C1"))) {
+            fail Problem { detail: "invalid shared layout" }
+        }
+        first = blocks.len()
+        next = 0
+        start_block(mut blocks, words[0], words[1])?
+        if words.len() == 4 { start_block(mut blocks, words[2], words[3])? }
+        return
+    }
+    if blocks.len() == 0 || !valid_name(words[0]) { fail Problem { detail: "invalid register" } }
+    if words[1].len() != 3 || !std.enc.is_lower_hex(words[1]) { fail Problem { detail: "invalid offset" } }
+    let offset = std.num.parse_u64_radix(words[1], 16) ?? 0x1000
+    if offset >= blocks[first].span { fail Problem { detail: "register outside block" } }
+    if offset % 4 != 0 || offset < next { fail Problem { detail: "unaligned or unordered offset" } }
+    next = offset + 4
+    append_item(mut blocks, first, Item { name: words[0].clone(), value: offset })?
+    let used = 0u64
+    for i in 2..words.len() {
+        let field = read_field(words[i])?
+        if (used & field.value) != 0 { fail Problem { detail: "overlapping field ${words[i]}" } }
+        used = used | field.value
+        append_item(mut blocks, first, field)?
+    }
+}
+
+priv fn parse_map(source: str) -> Vec<Block> fails { Problem } {
+    let blocks: Vec<Block> = []
+    let first = 0u64
+    let next = 0u64
+    let line = 0u64
+    for raw in std.text.lines(source) {
+        line += 1
+        if raw == "" || raw.starts_with("#") { continue }
+        let words = std.text.split_whitespace(raw)
+        parse_line(words, mut blocks, mut first, mut next) catch {
+            Problem { detail } => fail Problem { detail: "esp32s3.regs:$line: $detail" }
+        }
+    }
+    if blocks.len() != BLOCKS.len() || next == 0 { fail Problem { detail: "incomplete ESP32-S3 register map" } }
+    blocks
+}
+
+priv fn family(name: str) -> str {
+    let end = name.len()
+    if std.text.is_ascii_digit(name.byte(end - 1)) { name[0..end-1].clone() } else { name.clone() }
+}
+
+priv fn render(blocks: Vec<Block>, source: str, lock: str, generator: str) -> str {
+    let text = "namespace esp32s3_hal\n\n"
+    text.push("// Generated by esp-blood/esp-pacs. See esp-pac/esp32s3.regs and esp-pac/generate.blood.\n")
+    text.push("// ESP-IDF 7101770dc6db2667b3c477cc31365dd1acd6db4e components/soc/esp32s3/register/soc/\n")
+    text.push("// generate.blood SHA-256 ${sha256(generator)}\n")
+    text.push("// esp32s3.regs SHA-256 ${sha256(source)}\n")
+    text.push("// headers.sha256 SHA-256 ${sha256(lock)}\n")
+    for block in blocks {
+        let header = if block.name == "TIMG1" { "timer_group" } else { std.text.ascii_lower_str(family(block.name)) }
+        text.push("\n// reg_base.h and ${header}_reg.h\n")
+        for item in block.items {
+            let value = if item.mask { item.value } else { block.base + item.value }
+            text.push("priv const PAC_${block.name}_${item.name}: u32 = 0x${std.text.fmt_hex_u64(value, 8)}u32\n")
+        }
+    }
+    text
+}
+
+priv fn run() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Problem } {
+    let arg = std.sys.Env.arg(0) ?? ""
+    let other = std.sys.Env.arg(1) ?? ""
+    let checking = arg == "--check" || other == "--check"
+    let path = if arg == "--check" { other.clone() } else { arg.clone() }
+    if arg == "--help" || arg == "-h" || (arg == "test" && (other == "--help" || other == "-h")) {
+        std.sys.Stdio.write_out("$USAGE\n")?
+        return
+    }
+    if arg != "test" && (path == "" || path.starts_with("-") ||
+        (!checking && other != "") || std.sys.Env.arg(2) is .Some(_)) {
+        fail Problem { detail: USAGE }
+    }
+    let source = std.sys.Fs.read_text("esp-pac/esp32s3.regs")?
+    let lock = std.sys.Fs.read_text("esp-pac/headers.sha256")?
+    let generator = std.sys.Fs.read_text("esp-pac/generate.blood")?
+    let blocks = parse_map(source)?
+    let text = render(blocks, source, lock, generator)
+    if arg == "test" {
+        test_pac(source, blocks, text, lock)?
+    } else if checking {
+        if !std.sys.Fs.exists(path)? ||
+            !(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .File) ||
+            !std.bytes.eq(std.sys.Fs.read(path)?.view_of(), text) {
+            fail Problem { detail: "missing or stale output: $path" }
+        }
+    } else {
+        std.sys.write_text(path, text)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    try { run()?; 0 } catch {
+        Problem { detail } => { std.sys.Stdio.eprintln("PAC: $detail"); 2 },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("PAC: $path: $kind"); 2 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("PAC: expected UTF-8 text"); 2 },
+    }
+}

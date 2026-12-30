@@ -20,7 +20,7 @@ RTC_CNTL, RTC_IO and SENS use 1 KiB address windows. Other blocks use 4 KiB.
 
 ## Consume the output
 
-The [generator](../esp-pac/generate.py) emits private unsigned 32-bit
+The [generator](../esp-pac/generate.blood) emits private unsigned 32-bit
 constants in the `esp32s3_hal` namespace. A register such as
 `PAC_UART0_STATUS` holds an absolute address. A field such as
 `PAC_UART0_TXFIFO_CNT_MASK` already includes its shift. An indexed
@@ -30,7 +30,9 @@ the index and apply the documented stride.
 The file records the hashes of the generator, map and header lock.
 Regenerate after changing any of those inputs. Before updating a consumer
 snapshot, run both [source comparisons](../README.md#compare-with-upstream).
-The C check selects `REG_I2C_BASE(0)` or `REG_I2C_BASE(1)` before checking
+The [header check](../esp-pac/upstream.blood) reads the preprocessor’s macro
+dump. It rejects missing or unsupported expressions. It resolves
+`DR_REG_I2C_BASE` to `REG_I2C_BASE(0)` or `REG_I2C_BASE(1)` before checking
 the corresponding I2C registers. The Rust comparison maps GDMA to `DMA`.
 A consumer should record the full generator repository commit alongside
 the digest of its generated file.

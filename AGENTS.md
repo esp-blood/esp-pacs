@@ -6,7 +6,7 @@ Begin with `git status --short --branch` and preserve unrelated edits.
 ## Scope and validation
 
 Follow [register format](docs/registers.md). Regenerate test output outside the tree.
-Run `python3 tests/check-pac.py`, then use both upstream comparisons from
+Run `esp run esp-pac test`, then use both upstream comparisons from
 the README for data changes. Keep side effects, pin assignments and runtime
 code downstream. Review the generated snapshot before updating esp-hal.
 

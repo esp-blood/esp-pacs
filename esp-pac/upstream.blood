@@ -1,0 +1,174 @@
+namespace pac
+
+// Only the macro forms referenced by the locked ESP-IDF 6.0.2 headers are
+// supported. Ask the host preprocessor for definitions, never compile a probe.
+priv fn definitions(idf: str, lock: str) -> Map<str, str>
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Problem } {
+    let components = "$idf/components"
+    let cmd = std.sys.command("cc")
+    for arg in ["-E", "-dM", "-std=c17", "-x", "c", "-I", "$components/soc/esp32s3/include",
+                "-I", "$components/soc/esp32s3/register", "-I", "$components/esp_common/include"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    let seen = Map.new<str, bool>()
+    for row in std.text.lines(lock) {
+        let words = std.text.split_whitespace(row)
+        if words.len() != 2 || seen.contains(words[1]) { fail Problem { detail: "invalid header lock: $row" } }
+        let path = "$components/${words[1]}"
+        if sha256(std.sys.Fs.read_text(path)?) != words[0] {
+            fail Problem { detail: "unverified header ${words[1]}" }
+        }
+        seen.insert(words[1].clone(), true)
+        if path.ends_with("_reg.h") {
+            std.sys.arg(mut cmd, "-include")
+            std.sys.arg(mut cmd, path)
+        }
+    }
+    if seen.len() != 19 { fail Problem { detail: "expected 19 locked headers" } }
+    std.sys.arg(mut cmd, "/dev/null")
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != (std.sys.Exit.Code { code: 0 }) {
+        fail Problem { detail: "cc -E returned ${result.status}: ${result.stderr}" }
+    }
+    let macros = Map.new<str, str>()
+    for row in std.text.lines(result.stdout) {
+        if !row.starts_with("#define ") { continue }
+        let parts = std.text.splitn(row, " ", 3)
+        if parts.len() == 3 {
+            macros.insert(parts[1].clone(), std.text.replace(parts[2], " ", ""))
+        }
+    }
+    macros
+}
+
+// Locate the lowest-precedence top-level operator, taking the last among
+// equal peers. The two indexed base expressions with ?: have no nested ?:.
+priv fn operator_at(s: str) -> u64 {
+    let depth = 0u64
+    let rank = 6u64
+    let found = s.len()
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '(' { depth += 1; continue }
+        if ch == ')' {
+            if depth == 0 { return s.len() }
+            depth -= 1
+            continue
+        }
+        if depth != 0 { continue }
+        if ch == '?' { return i }
+        let priority = if ch == '>' { 1u64 }
+            else if ch == '<' && s.matches_at(i, "<<") { 2u64 }
+            else if ch == '+' || ch == '-' { 3u64 }
+            else if ch == '*' { 4u64 }
+            else { 7u64 }
+        if priority <= rank { rank = priority; found = i }
+    }
+    found
+}
+
+priv fn evaluate(macros: Map<str, str>, s: str, index: u64, depth: u64) -> Option<u64> {
+    if depth > 32 || s.len() == 0 { return .None }
+    let at = operator_at(s)
+    if at < s.len() {
+        let left = evaluate(macros, s[0..at], index, depth + 1)?
+        let op = s.byte(at)
+        if op == '?' {
+            let colon = std.text.find_from(s, ":", at + 1) ?? s.len()
+            if colon == s.len() { return .None }
+            if left != 0 { return evaluate(macros, s[at+1..colon], index, depth + 1) }
+            return evaluate(macros, s[colon+1..s.len()], index, depth + 1)
+        }
+        let width = if s.matches_at(at, ">=") || op == '<' { 2u64 } else { 1u64 }
+        let right = evaluate(macros, s[at+width..s.len()], index, depth + 1)?
+        if left > 0xffffffff || right > 0xffffffff { return .None }
+        if op == '>' { return .Some(if left > right || (width == 2 && left == right) { 1 } else { 0 }) }
+        if op == '<' && right < 32 { return .Some(left << right) }
+        if op == '+' { return .Some(left + right) }
+        if op == '-' && left >= right { return .Some(left - right) }
+        if op == '*' { return .Some(left * right) }
+        return .None
+    }
+    if s.starts_with("(") && s.ends_with(")") { return evaluate(macros, s[1..s.len()-1], index, depth + 1) }
+    if s == "i" || s == "nr" { return .Some(index) }
+    if std.text.is_ascii_digit(s.byte(0)) {
+        let end = if s.ends_with("UL") { s.len() - 2 } else if s.ends_with("U") { s.len() - 1 } else { s.len() }
+        let n = if s.starts_with("0x") { std.num.parse_u64_radix(s[2..end], 16) ?? 0x100000000 }
+            else { std.num.parse_u64(s[0..end]) ?? 0x100000000 }
+        if n > 0xffffffff { return .None }
+        return .Some(n)
+    }
+    if s.starts_with("BIT(") && s.ends_with(")") {
+        let bit = evaluate(macros, s[4..s.len()-1], index, depth + 1)?
+        return evaluate(macros, macros.get_view("BIT(nr)")?, bit, depth + 1)
+    }
+    // i2c_reg.h expects its caller to supply DR_REG_I2C_BASE per instance.
+    let key = if s == "DR_REG_I2C_BASE" { "REG_I2C_BASE(i)" } else { s.clone() }
+    evaluate(macros, macros.get_view(key)?, index, depth + 1)
+}
+
+priv fn vendor_name(block: str, name: str) -> str {
+    if name == "BASE" {
+        let base = match block {
+            "TIMG1" => "TIMERGROUP1",
+            "UART0" => "UART",
+            "I2C0" => "I2C_EXT",
+            "I2C1" => "I2C1_EXT",
+            "I2S0" => "I2S",
+            "RTC_IO" => "RTCIO",
+            "RTC_CNTL" => "RTCCNTL",
+            _ => block.clone(),
+        }
+        return "DR_REG_${base}_BASE"
+    }
+    let prefix = if block == "RTC_IO" && name.starts_with("GPIO_") { "RTC_" } else { "${family(block)}_" }
+    if name.ends_with("_MASK") {
+        let field = if block == "IO_MUX" { "" } else { prefix.clone() }
+        return "$field${name[0..name.len()-5]}_M"
+    }
+    let indexed = block == "TIMG1" || block == "SPI2" || block == "SPI3" ||
+        block == "I2S0" || block == "UART0" || block == "UART1"
+    let suffix = if indexed { "(i)" } else { "" }
+    "$prefix${name}_REG$suffix"
+}
+
+priv fn check_headers(idf: str, lock: str, blocks: Vec<Block>)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Problem } {
+    let macros = definitions(idf, lock)?
+    for block in blocks {
+        let index = std.num.parse_u64(block.name[block.name.len()-1..block.name.len()]) ?? 0
+        for item in block.items {
+            let key = vendor_name(block.name, item.name)
+            let .Some(value) = evaluate(macros, key, index, 0) else {
+                fail Problem { detail: "missing or unsupported header macro $key" }
+            }
+            let expected = if item.mask { item.value } else { block.base + item.value }
+            if expected != value {
+                fail Problem { detail: "PAC_${block.name}_${item.name} = $expected, header $key = $value" }
+            }
+        }
+    }
+}
+
+priv fn check_rust(path: str, blocks: Vec<Block>) needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, Problem } {
+    // esp-rs/esp-pacs a3fedc7cd9050873a2a09970f7daca1abaf3a3ff esp32s3/src/lib.rs
+    let source = std.sys.Fs.read_text(path)?
+    if sha256(source) != "11c977da5e7d3ebdfa3d40f9ebc662e5f2e2f5b349011fc1cf5e39b05f5f1c58" {
+        fail Problem { detail: "unexpected esp-pacs source" }
+    }
+    let rows = std.text.lines(source)
+    for block in blocks {
+        let name = if block.name == "GDMA" { "DMA" } else { block.name.clone() }
+        let found = false
+        for row in rows {
+            if !row.starts_with("pub type $name = crate::Periph<") || !row.ends_with(">;") { continue }
+            let parts = std.text.split(row, "::RegisterBlock, 0x")
+            if parts.len() != 2 { continue }
+            let digits = std.text.replace(parts[1][0..parts[1].len()-2].clone(), "_", "")
+            found = (std.num.parse_u64_radix(digits, 16) ?? 0) == block.base
+            break
+        }
+        if !found { fail Problem { detail: "base address mismatch for ${block.name}" } }
+    }
+}

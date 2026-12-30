@@ -1,6 +1,6 @@
 # esp-pacs
 
-<a href="README.zh_CN.md">简体中文</a> · [Release notes](RELEASE_NOTES.md) · [Register format](docs/registers.md) · [Generator](esp-pac/generate.py)
+<a href="README.zh_CN.md">简体中文</a> · [Release notes](RELEASE_NOTES.md) · [Register format](docs/registers.md) · [Generator](esp-pac/generate.blood)
 
 Generate **ESP32-S3 peripheral register constants for Blood** from a
 reviewed map. This repository owns the register data and generator for
@@ -14,13 +14,14 @@ The HAL owns register reads, writes, ordering and side effects.
 ## Generate and check
 
 From the repository root, run the offline checks and generate a file in
-a temporary directory. These steps need only Python 3.12 and a POSIX shell.
+a temporary directory. Use Blood 0.0.27, the `esp` launcher from `esp-tools`
+on your `PATH`, and a POSIX shell.
 
 ```bash
-python3 tests/check-pac.py
+esp run esp-pac test
 out=$(mktemp -d)
-python3 esp-pac/generate.py "$out/pac.blood"
-python3 esp-pac/generate.py --check "$out/pac.blood"
+esp run esp-pac "$out/pac.blood"
+esp run esp-pac --check "$out/pac.blood"
 ```
 
 The generator replaces the named destination. Check mode leaves it
@@ -34,15 +35,16 @@ Set `ESP_PACS_SOURCE` to the root of the [pinned esp-rs checkout](https://github
 Either option can run independently.
 
 ```bash
-python3 tests/check-pac.py --headers "$IDF_SOURCE" \
+esp run esp-pac test --headers "$IDF_SOURCE" \
     --esp-pacs "$ESP_PACS_SOURCE/esp32s3/src/lib.rs"
 ```
 
-The first check verifies 19 header digests and compiles C17 assertions
-with host `cc` for every value. The second verifies the Rust module
-digest and compares all 18 base addresses. The tests use local files
-and do not access a board. The map covers selected registers on ESP32-S3
-only. It provides no board pin assignments or peripheral initialization.
+The first check verifies 19 header digests. It runs the host preprocessor
+(`cc -E -dM`) and evaluates the macros in Blood to compare all 435 values.
+The second checks the Rust source digest and compares all 18 base addresses.
+The tests read local files only. They do not access a board.
+The map covers selected registers on ESP32-S3 only. It provides no board pin
+assignments or peripheral initialization.
 
 See [license terms](LICENSE.md) and [third-party notices](THIRD_PARTY.md).
 
