@@ -2,20 +2,24 @@
 
 <a href="README.zh_CN.md">简体中文</a> · [Release notes](RELEASE_NOTES.md) · [Register format](docs/registers.md) · [Generator](esp-pac/generate.blood)
 
-Generate **ESP32-S3 peripheral register constants for Blood** from a
-reviewed map. This repository owns the register data and generator for
-esp-blood. Its output is a single Blood source file that the HAL can
-compile offline.
+**esp-pacs** generates ESP32-S3 peripheral register addresses and bit
+masks for the [Blood programming language](https://github.com/anomalyco/blood).
+The [register map](esp-pac/esp32s3.regs) covers 435 constants across 18
+peripheral blocks. For example, the GPIO base `0x60004000` and byte offset
+`0x008` give `PAC_GPIO_OUT_W1TS` the address `0x60004008`.
 
-The v0.1.0-alpha preview covers 435 constants across 18 peripheral blocks.
-For example, `PAC_GPIO_OUT_W1TS` is the address `0x60004008`.
-The HAL owns register reads, writes, ordering and side effects.
+[esp-hal](https://github.com/esp-blood/esp-hal) includes the generated
+`pac.blood` file so it can build offline. The HAL handles register reads,
+writes, ordering and side effects. Use this repository to inspect the map,
+regenerate the file or verify its contents.
 
 ## Generate and check
 
-From the repository root, run the offline checks and generate a file in
-a temporary directory. Use Blood 0.0.27, the `esp` launcher from `esp-tools`
-on your `PATH`, and a POSIX shell.
+Install host [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27)
+with its standard store. Put `blood` and the `esp` launcher from
+[esp-tools](https://github.com/esp-blood/esp-tools) on `PATH`.
+The launcher needs Bash, a SHA-256 utility and a host compiler.
+In a POSIX shell, run these commands from the repository root.
 
 ```bash
 esp run esp-pac test
@@ -24,9 +28,10 @@ esp run esp-pac "$out/pac.blood"
 esp run esp-pac --check "$out/pac.blood"
 ```
 
-The generator replaces the named destination. Check mode leaves it
-untouched and fails on missing or stale output. CI runs the offline
-tests, including shared register layouts and 16 deliberately invalid maps.
+The test checks shared layouts and rejects 16 invalid maps. The next steps
+write `pac.blood` in a temporary directory and compare it byte for byte with
+freshly generated output. Generation replaces the destination. `--check`
+leaves the file untouched and fails if it is missing or stale.
 
 ## Compare with upstream
 
@@ -39,13 +44,13 @@ esp run esp-pac test --headers "$IDF_SOURCE" \
     --esp-pacs "$ESP_PACS_SOURCE/esp32s3/src/lib.rs"
 ```
 
-The first check verifies 19 header digests. It runs the host preprocessor
-(`cc -E -dM`) and evaluates the macros in Blood to compare all 435 values.
-The second checks the Rust source digest and compares all 18 base addresses.
-The tests read local files only. They do not access a board.
-The map covers selected registers on ESP32-S3 only. It provides no board pin
-assignments or peripheral initialization.
+- `--headers` verifies the [19 header digests](esp-pac/headers.sha256), runs the host preprocessor (`cc -E -dM`) and evaluates the macros in Blood to compare all 435 values.
+- `--esp-pacs` verifies the Rust source digest and compares all 18 peripheral base addresses.
 
-See [license terms](LICENSE.md) and [third-party notices](THIRD_PARTY.md).
+Both checks use local files and need no board. The map covers selected
+ESP32-S3 registers. Board pin assignments and peripheral initialization
+belong to the application and its drivers.
 
-Private source preview · `v0.1.0-alpha` · [Current terms](LICENSE.md) · [Ecosystem](https://github.com/esp-blood/esp-blood)
+See [third-party notices](THIRD_PARTY.md) for the register data sources.
+
+Source preview · `v0.1.0-alpha` · [MIT OR Apache-2.0](LICENSE.md) · [Ecosystem](https://github.com/esp-blood/esp-blood)
